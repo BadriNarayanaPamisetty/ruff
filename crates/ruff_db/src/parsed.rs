@@ -12,7 +12,7 @@ use ruff_python_parser::{
     parse_string_annotation, parse_unchecked,
 };
 
-use crate::files::File;
+use crate::files::{File, FileRootKind};
 use crate::source::{read_source_text, source_text};
 use crate::{Db, PythonFile};
 
@@ -47,8 +47,8 @@ pub(super) fn disable_eviction(db: &mut dyn Db) {
 }
 
 fn parsed_module_impl(db: &dyn Db, file: File, target_version: PythonVersion) -> Parsed<ModModule> {
-    // A bundled stub's AST is often enough for type inference. Only cache its decompressed
-    // source if a caller asks for the text itself.
+    // Keep a bundled stub's source tied to the AST's lifetime. Only create a separate
+    // source-text memo if a caller asks for the text itself.
     let source = if file.path(db).is_vendored_path() {
         read_source_text(db, file)
     } else {
@@ -64,7 +64,22 @@ fn parsed_module_impl(db: &dyn Db, file: File, target_version: PythonVersion) ->
     if let Some(notebook) = source.as_notebook() {
         parse_cells_unchecked(&source, notebook.cell_offsets().content_ranges(), &options)
     } else {
-        parse_unchecked(&source, options)
+        // Dependencies are often used only for their AST. Keep the exact source snapshot
+        // so token access stays valid across edits and doesn't add any Salsa dependencies.
+        let path = file.path(db);
+        let dependency = path.is_vendored_path()
+            || path
+                .as_system_path()
+                .and_then(|path| db.files().root(db, path))
+                .is_some_and(|root| {
+                    root.kind_at_time_of_creation(db) == FileRootKind::SitePackages
+                });
+        let parsed = if dependency && let Some(text) = source.shared_text() {
+            ruff_python_parser::parse_with_deferred_tokens(text, options)
+        } else {
+            parse_unchecked(&source, options)
+        };
+        parsed
             .try_into_module()
             .expect("PySourceType always parses into a module")
     }
@@ -1110,6 +1125,25 @@ else:
                 .iter()
                 .any(|event| matches!(event.kind, EventKind::WillExecute { .. }))
         );
+    }
+
+    #[test]
+    fn dependency_tokens_follow_their_source_snapshot() -> crate::system::Result<()> {
+        let mut db = TestDb::new();
+        db.files().try_add_root(
+            &db,
+            SystemPath::new("/library"),
+            crate::files::FileRootKind::SitePackages,
+        );
+        let path = "/library/test.pyi";
+        db.write_file(path, "x: int")?;
+        let file = system_path_to_file(&db, path).unwrap();
+        let old = parsed_module(&db, PythonFile::new(&db, file, PythonVersion::PY312)).load(&db);
+
+        db.write_file(path, "x: int  # changed")?;
+        let new = parsed_module(&db, PythonFile::new(&db, file, PythonVersion::PY312)).load(&db);
+        assert_ne!(old.tokens(), new.tokens());
+        Ok(())
     }
 
     #[test]

@@ -71,6 +71,8 @@ pub use crate::parser::ParseOptions;
 
 use crate::parser::Parser;
 
+use std::sync::{Arc, OnceLock};
+
 use ruff_python_ast::token::{Token, TokenFlags, TokenKind, Tokens};
 use ruff_python_ast::{
     AtomicNodeIndex, Expr, Mod, ModExpression, ModModule, PySourceType, StringFlags, StringLiteral,
@@ -352,7 +354,7 @@ pub fn parse_cells_unchecked(
             .expect("module options should parse into a module");
 
         body.extend(syntax.body);
-        tokens.extend(cell_tokens);
+        tokens.extend(cell_tokens.into_tokens());
         errors.extend(cell_errors);
         unsupported_syntax_errors.extend(cell_unsupported_syntax_errors);
 
@@ -384,9 +386,69 @@ pub fn parse_cells_unchecked(
             range: TextRange::up_to(source.text_len()),
             body,
         },
-        tokens: Tokens::new(tokens),
+        tokens: ParsedTokens::Ready(Tokens::new(tokens)),
         errors,
         unsupported_syntax_errors,
+    }
+}
+
+/// Parses the source immediately but releases its token stream. If a caller
+/// requests tokens, reparse the same snapshot with the same options once.
+pub fn parse_with_deferred_tokens(source: &Arc<String>, options: ParseOptions) -> Parsed<Mod> {
+    Parser::new(source, options.clone()).parse_with_tokens(Some(Box::new(DeferredTokens {
+        source: source.clone(),
+        options,
+        tokens: OnceLock::new(),
+    })))
+}
+
+#[derive(Clone, get_size2::GetSize)]
+enum ParsedTokens {
+    Ready(Tokens),
+    Deferred(Box<DeferredTokens>),
+}
+
+#[derive(Clone, get_size2::GetSize)]
+struct DeferredTokens {
+    #[expect(
+        clippy::rc_buffer,
+        reason = "Avoid copying the source into an Arc<str>"
+    )]
+    source: Arc<String>,
+    #[get_size(ignore)]
+    options: ParseOptions,
+    tokens: OnceLock<Tokens>,
+}
+
+impl ParsedTokens {
+    fn get(&self) -> &Tokens {
+        match self {
+            Self::Ready(tokens) => tokens,
+            Self::Deferred(deferred) => deferred.tokens.get_or_init(|| {
+                parse_unchecked(&deferred.source, deferred.options.clone())
+                    .tokens
+                    .into_tokens()
+            }),
+        }
+    }
+
+    fn into_tokens(self) -> Tokens {
+        match self {
+            Self::Ready(tokens) => tokens,
+            Self::Deferred(_) => self.get().clone(),
+        }
+    }
+}
+
+impl PartialEq for ParsedTokens {
+    fn eq(&self, other: &Self) -> bool {
+        self.get() == other.get()
+    }
+}
+
+impl std::fmt::Debug for ParsedTokens {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.get().fmt(f)
     }
 }
 
@@ -394,7 +456,7 @@ pub fn parse_cells_unchecked(
 #[derive(Debug, PartialEq, Clone, get_size2::GetSize)]
 pub struct Parsed<T> {
     syntax: T,
-    tokens: Tokens,
+    tokens: ParsedTokens,
     errors: Vec<ParseError>,
     unsupported_syntax_errors: Vec<UnsupportedSyntaxError>,
 }
@@ -407,7 +469,7 @@ impl<T> Parsed<T> {
 
     /// Returns all the tokens for the parsed output.
     pub fn tokens(&self) -> &Tokens {
-        &self.tokens
+        self.tokens.get()
     }
 
     /// Returns a list of syntax errors found during parsing.
@@ -628,5 +690,20 @@ pub struct ModeParseError;
 impl std::fmt::Display for ModeParseError {
     fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
         write!(f, r#"mode must be "exec", "eval", "ipython", or "single""#)
+    }
+}
+
+#[cfg(test)]
+mod deferred_tokens_tests {
+    use super::*;
+
+    #[test]
+    fn tokens_match_after_error_recovery() {
+        let source = Arc::new("def f(:\n    return 'x'  # comment\n".to_owned());
+        let options = ParseOptions::from(PySourceType::Python);
+        let eager = parse_unchecked(&source, options.clone());
+        let deferred = parse_with_deferred_tokens(&source, options);
+        assert_eq!(eager, deferred);
+        assert!(std::ptr::eq(deferred.tokens(), deferred.tokens()));
     }
 }

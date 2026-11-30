@@ -23,8 +23,8 @@ use crate::parser::scratch_buffer::ScratchBuffer;
 use crate::string::InterpolatedStringKind;
 use crate::token_set::TokenSet;
 use crate::token_source::{TokenSource, TokenSourceCheckpoint};
+use crate::{DeferredTokens, Parsed, ParsedTokens, Tokens};
 use crate::{Mode, ParseError, ParseErrorType, UnsupportedSyntaxErrorKind};
-use crate::{Parsed, Tokens};
 
 pub use crate::parser::options::ParseOptions;
 
@@ -153,7 +153,14 @@ impl<'src> Parser<'src> {
     }
 
     /// Consumes the [`Parser`] and returns the parsed [`Parsed`].
-    pub(crate) fn parse(mut self) -> Parsed<Mod> {
+    pub(crate) fn parse(self) -> Parsed<Mod> {
+        self.parse_with_tokens(None)
+    }
+
+    pub(super) fn parse_with_tokens(
+        mut self,
+        deferred: Option<Box<DeferredTokens>>,
+    ) -> Parsed<Mod> {
         let syntax = self.maybe_grow_stack(|parser| match parser.options.mode {
             Mode::Expression | Mode::ParenthesizedExpression => {
                 Mod::Expression(parser.parse_single_expression())
@@ -161,7 +168,7 @@ impl<'src> Parser<'src> {
             Mode::Module | Mode::Ipython => Mod::Module(parser.parse_module()),
         });
 
-        self.finish(syntax)
+        self.finish(syntax, deferred)
     }
 
     /// Parses a single expression.
@@ -222,7 +229,7 @@ impl<'src> Parser<'src> {
         }
     }
 
-    fn finish(self, syntax: Mod) -> Parsed<Mod> {
+    fn finish(self, syntax: Mod, deferred: Option<Box<DeferredTokens>>) -> Parsed<Mod> {
         assert_eq!(
             self.current_token_kind(),
             TokenKind::EndOfFile,
@@ -230,7 +237,14 @@ impl<'src> Parser<'src> {
         );
         // TODO consider re-integrating lexical error handling into the parser?
         let parse_errors = self.errors;
-        let (tokens, lex_errors) = self.tokens.finish();
+        let (mut tokens, lex_errors) = self.tokens.finish();
+        let tokens = match deferred {
+            Some(deferred) => ParsedTokens::Deferred(deferred),
+            None => {
+                tokens.shrink_to_fit();
+                ParsedTokens::Ready(Tokens::new(tokens))
+            }
+        };
 
         // Fast path for when there are no lex errors.
         // There's no fast path for when there are no parse errors because a lex error
@@ -238,7 +252,7 @@ impl<'src> Parser<'src> {
         if lex_errors.is_empty() {
             return Parsed {
                 syntax,
-                tokens: Tokens::new(tokens),
+                tokens,
                 errors: parse_errors,
                 unsupported_syntax_errors: self.unsupported_syntax_errors,
             };
@@ -270,7 +284,7 @@ impl<'src> Parser<'src> {
 
         Parsed {
             syntax,
-            tokens: Tokens::new(tokens),
+            tokens,
             errors: merged,
             unsupported_syntax_errors: self.unsupported_syntax_errors,
         }

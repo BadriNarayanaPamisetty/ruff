@@ -87,6 +87,13 @@ pub struct SourceText {
 }
 
 impl SourceText {
+    pub(crate) fn shared_text(&self) -> Option<&Arc<String>> {
+        match &self.inner.kind {
+            SourceTextKind::Text(text) => Some(text),
+            SourceTextKind::Notebook { .. } => None,
+        }
+    }
+
     /// Returns the python code as a `str`.
     pub fn as_str(&self) -> &str {
         match &self.inner.kind {
@@ -119,7 +126,7 @@ impl SourceText {
     #[must_use]
     pub fn with_text(&self, new_text: String, source_map: &SourceMap) -> Self {
         let new_kind = match &self.inner.kind {
-            SourceTextKind::Text(_) => SourceTextKind::Text(new_text),
+            SourceTextKind::Text(_) => SourceTextKind::Text(Arc::new(new_text)),
 
             SourceTextKind::Notebook { notebook } => {
                 let mut new_notebook = notebook.as_ref().clone();
@@ -186,7 +193,7 @@ struct SourceTextInner {
 
 #[derive(Eq, PartialEq, get_size2::GetSize, Clone)]
 enum SourceTextKind {
-    Text(String),
+    Text(Arc<String>),
     Notebook {
         // Jupyter notebooks are not very relevant for memory profiling, and contain
         // arbitrary JSON values that do not implement the `GetSize` trait.
@@ -197,7 +204,7 @@ enum SourceTextKind {
 
 impl From<String> for SourceTextKind {
     fn from(value: String) -> Self {
-        SourceTextKind::Text(value)
+        SourceTextKind::Text(Arc::new(value))
     }
 }
 

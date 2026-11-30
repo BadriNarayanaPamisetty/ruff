@@ -33,7 +33,10 @@ pub enum FileRootKind {
     /// The root of a project.
     Project,
 
-    /// A non-project module resolution search path.
+    /// An installed library root.
+    SitePackages,
+
+    /// Another module resolution search path, which can also contain project files.
     SearchPath,
 }
 
@@ -41,7 +44,7 @@ impl FileRootKind {
     const fn durability(self) -> Durability {
         match self {
             FileRootKind::Project => Durability::LOW,
-            FileRootKind::SearchPath => Durability::HIGH,
+            FileRootKind::SitePackages | FileRootKind::SearchPath => Durability::HIGH,
         }
     }
 }
