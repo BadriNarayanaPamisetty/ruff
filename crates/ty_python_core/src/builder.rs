@@ -73,7 +73,7 @@ use crate::use_def::{
 };
 use crate::{
     AncestorsIter, EvaluationMode, LoopHeader, LoopHeaderId, NarrowingAliasPredicate,
-    PossiblyNarrowedPlaces, SemanticIndex,
+    PossiblyNarrowedPlaces, SemanticIndexData,
 };
 use crate::{Db, Statement, StatementNodeKey};
 
@@ -424,7 +424,7 @@ impl<'db, 'ast> SemanticIndexBuilder<'db, 'ast> {
             .expect("missing definition")
     }
 
-    /// See [`SemanticIndex::visible_ancestor_scopes`].
+    /// See [`crate::SemanticIndex::visible_ancestor_scopes`].
     fn visible_ancestor_scopes(
         &self,
         scope: FileScopeId,
@@ -3368,7 +3368,7 @@ impl<'db, 'ast> SemanticIndexBuilder<'db, 'ast> {
         }
     }
 
-    pub(super) fn build(mut self) -> SemanticIndex<'db> {
+    pub(super) fn build(mut self) -> SemanticIndexData<'db> {
         self.visit_body(self.module.suite());
 
         // Pop the root scope
@@ -3422,7 +3422,7 @@ impl<'db, 'ast> SemanticIndexBuilder<'db, 'ast> {
             })
             .collect();
 
-        SemanticIndex {
+        SemanticIndexData {
             place_tables,
             scopes: self.scopes.into(),
             expressions_by_node: self.expressions_by_node,
