@@ -1,19 +1,20 @@
 use std::fmt::Formatter;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use arc_swap::ArcSwapOption;
 use get_size2::{GetSize, GetSizeTracker};
+use ruff_python_ast::token::Tokens;
 use ruff_python_ast::{
     AnyRootNodeRef, HasNodeIndex, ModExpression, ModModule, NodeIndex, NodeIndexError,
     PythonVersion, StringLiteral,
 };
 use ruff_python_parser::{
-    ParseError, ParseErrorType, ParseOptions, Parsed, parse_cells_unchecked,
-    parse_string_annotation, parse_unchecked,
+    ParseError, ParseErrorType, ParseOptions, Parsed, ParsedSyntax, parse_cells_unchecked,
+    parse_string_annotation, parse_syntax_unchecked, parse_unchecked,
 };
 
-use crate::files::{File, FileRootKind};
-use crate::source::{read_source_text, source_text};
+use crate::files::{File, FilePath, FileRootKind};
+use crate::source::{SourceText, read_source_text, source_text};
 use crate::{Db, PythonFile};
 
 /// Returns the parsed AST of `file`, including its token stream.
@@ -46,42 +47,91 @@ pub(super) fn disable_eviction(db: &mut dyn Db) {
     parsed_module::set_eviction_capacity(db, 0);
 }
 
-fn parsed_module_impl(db: &dyn Db, file: File, target_version: PythonVersion) -> Parsed<ModModule> {
+fn parsed_module_impl(
+    db: &dyn Db,
+    file: File,
+    target_version: PythonVersion,
+) -> Arc<indexed::IndexedModule> {
+    let path = file.path(db);
     // Keep a bundled stub's source tied to the AST's lifetime. Only create a separate
     // source-text memo if a caller asks for the text itself.
-    let source = if file.path(db).is_vendored_path() {
+    let source = if path.is_vendored_path() {
         read_source_text(db, file)
     } else {
         source_text(db, file)
     };
-    let ty = file.source_type(db);
+    let options = ParseOptions::from(file.source_type(db)).with_target_version(target_version);
 
-    let options = ParseOptions::from(ty).with_target_version(target_version);
-
-    // Notebooks parse each cell as an independent module so a syntax error confined to one cell is
-    // surfaced instead of being masked by a later cell's content. Regular files take the existing
-    // single-parse path.
+    // Each notebook cell parses independently, so a syntax error in one cell can't
+    // be masked by a later cell. Keep the tokens produced by those individual parses.
     if let Some(notebook) = source.as_notebook() {
-        parse_cells_unchecked(&source, notebook.cell_offsets().content_ranges(), &options)
+        return indexed::IndexedModule::new(parse_cells_unchecked(
+            &source,
+            notebook.cell_offsets().content_ranges(),
+            &options,
+        ));
+    }
+
+    let (parsed, tokens) = if should_defer_tokens(db, path) {
+        let parsed = parse_syntax_unchecked(&source, options.clone());
+        let tokens = ModuleTokens::Deferred(Box::new(DeferredTokens {
+            source,
+            options,
+            tokens: OnceLock::new(),
+        }));
+        (parsed, tokens)
     } else {
-        // Dependencies are often used only for their AST. Keep the exact source snapshot
-        // so token access stays valid across edits and doesn't add any Salsa dependencies.
-        let path = file.path(db);
-        let dependency = path.is_vendored_path()
-            || path
-                .as_system_path()
-                .and_then(|path| db.files().root(db, path))
-                .is_some_and(|root| {
-                    root.kind_at_time_of_creation(db) == FileRootKind::SitePackages
-                });
-        let parsed = if dependency && let Some(text) = source.shared_text() {
-            ruff_python_parser::parse_with_deferred_tokens(text, options)
-        } else {
-            parse_unchecked(&source, options)
-        };
-        parsed
-            .try_into_module()
-            .expect("PySourceType always parses into a module")
+        let (parsed, tokens) = parse_unchecked(&source, options).into_parts();
+        (parsed, ModuleTokens::Ready(tokens))
+    };
+    let module = parsed
+        .try_into_module()
+        .expect("PySourceType always parses into a module");
+    indexed::IndexedModule::from_parts(module, tokens)
+}
+
+/// We usually need only the AST of a bundled stub or installed package. Other
+/// search paths can contain project files that need tokens for diagnostics.
+fn should_defer_tokens(db: &dyn Db, path: &FilePath) -> bool {
+    match path {
+        FilePath::Vendored(_) => true,
+        FilePath::System(path) => db
+            .files()
+            .root(db, path)
+            .is_some_and(|root| root.kind_at_time_of_creation(db) == FileRootKind::SitePackages),
+        FilePath::SystemVirtual(_) => false,
+    }
+}
+
+#[derive(Debug, get_size2::GetSize)]
+enum ModuleTokens {
+    Ready(Tokens),
+    // Keep the common case the size of a single token vector.
+    Deferred(Box<DeferredTokens>),
+}
+
+#[derive(get_size2::GetSize)]
+struct DeferredTokens {
+    source: SourceText,
+    #[get_size(ignore)]
+    options: ParseOptions,
+    tokens: OnceLock<Tokens>,
+}
+
+impl DeferredTokens {
+    fn get(&self) -> &Tokens {
+        self.tokens.get_or_init(|| {
+            // Error recovery can change the token stream. Reparse the original
+            // snapshot so the tokens match this AST even after the file changes.
+            let (_, tokens) = parse_unchecked(&self.source, self.options.clone()).into_parts();
+            tokens
+        })
+    }
+}
+
+impl std::fmt::Debug for DeferredTokens {
+    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+        self.tokens.fmt(f)
     }
 }
 
@@ -137,15 +187,14 @@ pub struct ParsedModule {
 }
 
 impl ParsedModule {
-    fn new(file: File, python_version: PythonVersion, parsed: Parsed<ModModule>) -> Self {
+    fn new(file: File, python_version: PythonVersion, parsed: Arc<indexed::IndexedModule>) -> Self {
         Self {
             file,
             python_version,
-            inner: Arc::new(ArcSwapOption::new(Some(indexed::IndexedModule::new(
-                parsed,
-            )))),
+            inner: Arc::new(ArcSwapOption::new(Some(parsed))),
         }
     }
+
     /// Loads a reference to the parsed module.
     ///
     /// Note that holding on to the reference will prevent garbage collection
@@ -155,11 +204,7 @@ impl ParsedModule {
             Some(parsed) => parsed,
             None => {
                 // Re-parse the file.
-                let parsed = indexed::IndexedModule::new(parsed_module_impl(
-                    db,
-                    self.file,
-                    self.python_version,
-                ));
+                let parsed = parsed_module_impl(db, self.file, self.python_version);
                 tracing::debug!(
                     "File `{}` was reparsed after being collected in the current Salsa revision",
                     self.file.path(db)
@@ -252,6 +297,14 @@ impl ParsedModuleRef {
         self.python_version
     }
 
+    /// Returns this module's tokens, reparsing the original source once if needed.
+    pub fn tokens(&self) -> &Tokens {
+        match &self.indexed.tokens {
+            ModuleTokens::Ready(tokens) => tokens,
+            ModuleTokens::Deferred(deferred) => deferred.get(),
+        }
+    }
+
     /// Number of indexed nodes in the root AST.
     pub fn node_count(&self) -> usize {
         self.indexed.node_count()
@@ -264,7 +317,7 @@ impl ParsedModuleRef {
 }
 
 impl std::ops::Deref for ParsedModuleRef {
-    type Target = Parsed<ModModule>;
+    type Target = ParsedSyntax<ModModule>;
 
     fn deref(&self) -> &Self::Target {
         &self.indexed.parsed
@@ -298,13 +351,16 @@ mod indexed {
 
     use ruff_python_ast::visitor::source_order::*;
     use ruff_python_ast::*;
-    use ruff_python_parser::Parsed;
+    use ruff_python_parser::{Parsed, ParsedSyntax};
+
+    use super::ModuleTokens;
 
     /// A wrapper around the AST that allows access to AST nodes by index.
     #[derive(Debug, get_size2::GetSize)]
     pub struct IndexedModule {
         index: IndexedNodes,
-        pub parsed: Parsed<ModModule>,
+        pub parsed: ParsedSyntax<ModModule>,
+        pub(super) tokens: ModuleTokens,
     }
 
     /// Compact storage for the address and [`RootNodeKind`] of every indexed AST node.
@@ -638,6 +694,14 @@ mod indexed {
     impl IndexedModule {
         /// Create a new [`IndexedModule`] from the given AST.
         pub fn new(parsed: Parsed<ModModule>) -> Arc<Self> {
+            let (parsed, tokens) = parsed.into_parts();
+            Self::from_parts(parsed, ModuleTokens::Ready(tokens))
+        }
+
+        pub(super) fn from_parts(
+            parsed: ParsedSyntax<ModModule>,
+            tokens: ModuleTokens,
+        ) -> Arc<Self> {
             let mut visitor = Visitor {
                 nodes: Some(IndexedNodesBuilder::new()),
                 index: 0,
@@ -647,6 +711,7 @@ mod indexed {
 
             let mut inner = Arc::new(IndexedModule {
                 parsed,
+                tokens,
                 index: IndexedNodes::default(),
             });
 
@@ -1008,22 +1073,25 @@ class C[T](Base, metaclass=Meta):
 mod tests {
     use crate::Db;
     use crate::PythonFile;
-    use crate::files::{system_path_to_file, vendored_path_to_file};
-    use crate::parsed::parsed_module;
+    use crate::files::{FileRootKind, system_path_to_file, vendored_path_to_file};
+    use crate::parsed::{ModuleTokens, parsed_module};
     use crate::source::source_text;
     use crate::system::{
         DbWithTestSystem, DbWithWritableSystem as _, SystemPath, SystemVirtualPath,
     };
     use crate::tests::TestDb;
     use crate::vendored::{VendoredFileSystemBuilder, VendoredPath};
-    use ruff_python_ast::PythonVersion;
+    use ruff_python_ast::{PySourceType, PythonVersion};
+    use ruff_python_parser::{ParseOptions, parse_unchecked};
     use salsa::EventKind;
     use zip::CompressionMethod;
 
     #[test]
     fn python_file() -> crate::system::Result<()> {
         let mut db = TestDb::new();
-        let path = "test.py";
+        db.files()
+            .try_add_root(&db, SystemPath::new("/src"), FileRootKind::SearchPath);
+        let path = "/src/test.py";
 
         db.write_file(path, "x = 10")?;
 
@@ -1033,6 +1101,7 @@ mod tests {
         let parsed = parsed_module(&db, file).load(&db);
 
         assert!(parsed.has_valid_syntax());
+        assert!(matches!(parsed.indexed.tokens, ModuleTokens::Ready(_)));
 
         Ok(())
     }
@@ -1040,16 +1109,30 @@ mod tests {
     #[test]
     fn python_ipynb_file() -> crate::system::Result<()> {
         let mut db = TestDb::new();
-        let path = SystemPath::new("test.ipynb");
+        db.files()
+            .try_add_root(&db, SystemPath::new("/library"), FileRootKind::SitePackages);
+        let path = SystemPath::new("/library/test.ipynb");
 
-        db.write_file(path, "%timeit a = b")?;
+        db.write_file(
+            path,
+            r#"{
+                "cells": [{"cell_type": "code", "source": "%timeit a = b", "metadata": {}, "outputs": []}],
+                "metadata": {},
+                "nbformat": 4,
+                "nbformat_minor": 4
+            }"#,
+        )?;
 
         let file = system_path_to_file(&db, path).unwrap();
+        assert!(source_text(&db, file).read_error().is_none());
 
         let file = PythonFile::new(&db, file, PythonVersion::latest_ty());
         let parsed = parsed_module(&db, file).load(&db);
 
         assert!(parsed.has_valid_syntax());
+        assert!(
+            matches!(&parsed.indexed.tokens, ModuleTokens::Ready(tokens) if !tokens.is_empty())
+        );
 
         Ok(())
     }
@@ -1116,6 +1199,9 @@ else:
         let parsed = parsed_module(&db, python_file).load(&db);
 
         assert!(parsed.has_valid_syntax());
+        assert!(
+            matches!(&parsed.indexed.tokens, ModuleTokens::Deferred(deferred) if deferred.tokens.get().is_none())
+        );
 
         // Parsing alone leaves the source-text query unevaluated.
         db.clear_salsa_events();
@@ -1130,19 +1216,30 @@ else:
     #[test]
     fn dependency_tokens_follow_their_source_snapshot() -> crate::system::Result<()> {
         let mut db = TestDb::new();
-        db.files().try_add_root(
-            &db,
-            SystemPath::new("/library"),
-            crate::files::FileRootKind::SitePackages,
-        );
+        db.files()
+            .try_add_root(&db, SystemPath::new("/library"), FileRootKind::SitePackages);
         let path = "/library/test.pyi";
-        db.write_file(path, "x: int")?;
+        let before = "def f(:\n    return 'x'  # comment\n";
+        let after = "x: int";
+        db.write_file(path, before)?;
         let file = system_path_to_file(&db, path).unwrap();
         let old = parsed_module(&db, PythonFile::new(&db, file, PythonVersion::PY312)).load(&db);
+        assert!(old.has_invalid_syntax());
+        let ModuleTokens::Deferred(deferred) = &old.indexed.tokens else {
+            panic!("expected deferred tokens for site-packages");
+        };
+        assert!(deferred.tokens.get().is_none());
 
-        db.write_file(path, "x: int  # changed")?;
+        db.write_file(path, after)?;
         let new = parsed_module(&db, PythonFile::new(&db, file, PythonVersion::PY312)).load(&db);
-        assert_ne!(old.tokens(), new.tokens());
+
+        let options =
+            ParseOptions::from(PySourceType::Stub).with_target_version(PythonVersion::PY312);
+        let eager = parse_unchecked(before, options.clone());
+        assert_eq!(old.errors(), eager.errors());
+        assert_eq!(old.tokens(), eager.tokens());
+        assert!(std::ptr::eq(deferred.tokens.get().unwrap(), old.tokens()));
+        assert_eq!(new.tokens(), parse_unchecked(after, options).tokens());
         Ok(())
     }
 

@@ -5,7 +5,7 @@ use std::str::FromStr;
 use bitflags::bitflags;
 use hashbrown::HashSet;
 use ruff_python_ast::name::Name;
-use ruff_python_ast::token::TokenKind;
+use ruff_python_ast::token::{Token, TokenKind};
 use ruff_python_ast::{
     Alias, AtomicNodeIndex, ElifElseClause, Expr, Int, IpyEscapeKind, Keyword, Mod, ModExpression,
     ModModule, ParameterWithDefault, Stmt, StringFlags,
@@ -23,8 +23,8 @@ use crate::parser::scratch_buffer::ScratchBuffer;
 use crate::string::InterpolatedStringKind;
 use crate::token_set::TokenSet;
 use crate::token_source::{TokenSource, TokenSourceCheckpoint};
-use crate::{DeferredTokens, Parsed, ParsedTokens, Tokens};
 use crate::{Mode, ParseError, ParseErrorType, UnsupportedSyntaxErrorKind};
+use crate::{Parsed, Tokens};
 
 pub use crate::parser::options::ParseOptions;
 
@@ -154,13 +154,15 @@ impl<'src> Parser<'src> {
 
     /// Consumes the [`Parser`] and returns the parsed [`Parsed`].
     pub(crate) fn parse(self) -> Parsed<Mod> {
-        self.parse_with_tokens(None)
+        self.parse_raw().map_tokens(|mut tokens| {
+            tokens.shrink_to_fit();
+            Tokens::new(tokens)
+        })
     }
 
-    pub(super) fn parse_with_tokens(
-        mut self,
-        deferred: Option<Box<DeferredTokens>>,
-    ) -> Parsed<Mod> {
+    /// Leaves the token buffer at its original capacity so callers can discard
+    /// it without first reallocating it.
+    pub(super) fn parse_raw(mut self) -> Parsed<Mod, Vec<Token>> {
         let syntax = self.maybe_grow_stack(|parser| match parser.options.mode {
             Mode::Expression | Mode::ParenthesizedExpression => {
                 Mod::Expression(parser.parse_single_expression())
@@ -168,7 +170,7 @@ impl<'src> Parser<'src> {
             Mode::Module | Mode::Ipython => Mod::Module(parser.parse_module()),
         });
 
-        self.finish(syntax, deferred)
+        self.finish(syntax)
     }
 
     /// Parses a single expression.
@@ -229,7 +231,7 @@ impl<'src> Parser<'src> {
         }
     }
 
-    fn finish(self, syntax: Mod, deferred: Option<Box<DeferredTokens>>) -> Parsed<Mod> {
+    fn finish(self, syntax: Mod) -> Parsed<Mod, Vec<Token>> {
         assert_eq!(
             self.current_token_kind(),
             TokenKind::EndOfFile,
@@ -237,14 +239,7 @@ impl<'src> Parser<'src> {
         );
         // TODO consider re-integrating lexical error handling into the parser?
         let parse_errors = self.errors;
-        let (mut tokens, lex_errors) = self.tokens.finish();
-        let tokens = match deferred {
-            Some(deferred) => ParsedTokens::Deferred(deferred),
-            None => {
-                tokens.shrink_to_fit();
-                ParsedTokens::Ready(Tokens::new(tokens))
-            }
-        };
+        let (tokens, lex_errors) = self.tokens.finish();
 
         // Fast path for when there are no lex errors.
         // There's no fast path for when there are no parse errors because a lex error

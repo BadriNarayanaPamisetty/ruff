@@ -71,8 +71,6 @@ pub use crate::parser::ParseOptions;
 
 use crate::parser::Parser;
 
-use std::sync::{Arc, OnceLock};
-
 use ruff_python_ast::token::{Token, TokenFlags, TokenKind, Tokens};
 use ruff_python_ast::{
     AtomicNodeIndex, Expr, Mod, ModExpression, ModModule, PySourceType, StringFlags, StringLiteral,
@@ -292,6 +290,12 @@ pub fn parse_unchecked(source: &str, options: ParseOptions) -> Parsed<Mod> {
     Parser::new(source, options).parse()
 }
 
+/// Returns the same syntax and diagnostics as [`parse_unchecked`], but drops
+/// the token buffer once the parser has finished using it for error recovery.
+pub fn parse_syntax_unchecked(source: &str, options: ParseOptions) -> ParsedSyntax<Mod> {
+    Parser::new(source, options).parse_raw().map_tokens(drop)
+}
+
 /// Parse the given Python source code using the specified [`PySourceType`].
 pub fn parse_unchecked_source(source: &str, source_type: PySourceType) -> Parsed<ModModule> {
     // SAFETY: Safe because `PySourceType` always parses to a `ModModule`
@@ -354,7 +358,7 @@ pub fn parse_cells_unchecked(
             .expect("module options should parse into a module");
 
         body.extend(syntax.body);
-        tokens.extend(cell_tokens.into_tokens());
+        tokens.extend(cell_tokens);
         errors.extend(cell_errors);
         unsupported_syntax_errors.extend(cell_unsupported_syntax_errors);
 
@@ -386,90 +390,55 @@ pub fn parse_cells_unchecked(
             range: TextRange::up_to(source.text_len()),
             body,
         },
-        tokens: ParsedTokens::Ready(Tokens::new(tokens)),
+        tokens: Tokens::new(tokens),
         errors,
         unsupported_syntax_errors,
     }
 }
 
-/// Parses the source immediately but releases its token stream. If a caller
-/// requests tokens, reparse the same snapshot with the same options once.
-pub fn parse_with_deferred_tokens(source: &Arc<String>, options: ParseOptions) -> Parsed<Mod> {
-    Parser::new(source, options.clone()).parse_with_tokens(Some(Box::new(DeferredTokens {
-        source: source.clone(),
-        options,
-        tokens: OnceLock::new(),
-    })))
-}
+/// The parsed syntax tree and diagnostics without the token stream.
+pub type ParsedSyntax<T> = Parsed<T, ()>;
 
-#[derive(Clone, get_size2::GetSize)]
-enum ParsedTokens {
-    Ready(Tokens),
-    Deferred(Box<DeferredTokens>),
-}
-
-#[derive(Clone, get_size2::GetSize)]
-struct DeferredTokens {
-    #[expect(
-        clippy::rc_buffer,
-        reason = "Avoid copying the source into an Arc<str>"
-    )]
-    source: Arc<String>,
-    #[get_size(ignore)]
-    options: ParseOptions,
-    tokens: OnceLock<Tokens>,
-}
-
-impl ParsedTokens {
-    fn get(&self) -> &Tokens {
-        match self {
-            Self::Ready(tokens) => tokens,
-            Self::Deferred(deferred) => deferred.tokens.get_or_init(|| {
-                parse_unchecked(&deferred.source, deferred.options.clone())
-                    .tokens
-                    .into_tokens()
-            }),
-        }
-    }
-
-    fn into_tokens(self) -> Tokens {
-        match self {
-            Self::Ready(tokens) => tokens,
-            Self::Deferred(_) => self.get().clone(),
-        }
-    }
-}
-
-impl PartialEq for ParsedTokens {
-    fn eq(&self, other: &Self) -> bool {
-        self.get() == other.get()
-    }
-}
-
-impl std::fmt::Debug for ParsedTokens {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        self.get().fmt(f)
-    }
-}
-
-/// Represents the parsed source code.
+/// Represents the parsed source code, including its tokens by default.
 #[derive(Debug, PartialEq, Clone, get_size2::GetSize)]
-pub struct Parsed<T> {
+pub struct Parsed<T, TokenStream = Tokens> {
     syntax: T,
-    tokens: ParsedTokens,
+    tokens: TokenStream,
     errors: Vec<ParseError>,
     unsupported_syntax_errors: Vec<UnsupportedSyntaxError>,
 }
 
 impl<T> Parsed<T> {
+    /// Returns all the tokens for the parsed output.
+    pub fn tokens(&self) -> &Tokens {
+        &self.tokens
+    }
+
+    /// Separates the tokens from the syntax tree and diagnostics.
+    pub fn into_parts(self) -> (ParsedSyntax<T>, Tokens) {
+        let parsed = Parsed {
+            syntax: self.syntax,
+            errors: self.errors,
+            unsupported_syntax_errors: self.unsupported_syntax_errors,
+            tokens: (),
+        };
+        (parsed, self.tokens)
+    }
+}
+
+impl<T, S> Parsed<T, S> {
+    fn map_tokens<U>(self, f: impl FnOnce(S) -> U) -> Parsed<T, U> {
+        Parsed {
+            syntax: self.syntax,
+            tokens: f(self.tokens),
+            errors: self.errors,
+            unsupported_syntax_errors: self.unsupported_syntax_errors,
+        }
+    }
+
     /// Returns the syntax node represented by this parsed output.
     pub fn syntax(&self) -> &T {
         &self.syntax
-    }
-
-    /// Returns all the tokens for the parsed output.
-    pub fn tokens(&self) -> &Tokens {
-        self.tokens.get()
     }
 
     /// Returns a list of syntax errors found during parsing.
@@ -531,7 +500,7 @@ impl<T> Parsed<T> {
     ///
     /// Note that any [`unsupported_syntax_errors`](Parsed::unsupported_syntax_errors) will not
     /// cause [`Err`] to be returned.
-    pub fn as_result(&self) -> Result<&Parsed<T>, &[ParseError]> {
+    pub fn as_result(&self) -> Result<&Self, &[ParseError]> {
         if self.has_valid_syntax() {
             Ok(self)
         } else {
@@ -544,7 +513,7 @@ impl<T> Parsed<T> {
     ///
     /// Note that any [`unsupported_syntax_errors`](Parsed::unsupported_syntax_errors) will not
     /// cause [`Err`] to be returned.
-    fn into_result(self) -> Result<Parsed<T>, ParseError> {
+    fn into_result(self) -> Result<Self, ParseError> {
         if self.has_valid_syntax() {
             Ok(self)
         } else {
@@ -553,15 +522,10 @@ impl<T> Parsed<T> {
     }
 }
 
-impl Parsed<Mod> {
-    /// Attempts to convert the [`Parsed<Mod>`] into a [`Parsed<ModModule>`].
-    ///
-    /// This method checks if the `syntax` field of the output is a [`Mod::Module`]. If it is, the
-    /// method returns [`Some(Parsed<ModModule>)`] with the contained module. Otherwise, it
-    /// returns [`None`].
-    ///
-    /// [`Some(Parsed<ModModule>)`]: Some
-    pub fn try_into_module(self) -> Option<Parsed<ModModule>> {
+impl<S> Parsed<Mod, S> {
+    /// Returns the parsed module if the root is a [`Mod::Module`], preserving
+    /// the diagnostics and any retained tokens.
+    pub fn try_into_module(self) -> Option<Parsed<ModModule, S>> {
         match self.syntax {
             Mod::Module(module) => Some(Parsed {
                 syntax: module,
@@ -573,14 +537,9 @@ impl Parsed<Mod> {
         }
     }
 
-    /// Attempts to convert the [`Parsed<Mod>`] into a [`Parsed<ModExpression>`].
-    ///
-    /// This method checks if the `syntax` field of the output is a [`Mod::Expression`]. If it is,
-    /// the method returns [`Some(Parsed<ModExpression>)`] with the contained expression.
-    /// Otherwise, it returns [`None`].
-    ///
-    /// [`Some(Parsed<ModExpression>)`]: Some
-    fn try_into_expression(self) -> Option<Parsed<ModExpression>> {
+    /// Returns the parsed expression if the root is a [`Mod::Expression`],
+    /// preserving the diagnostics and any retained tokens.
+    fn try_into_expression(self) -> Option<Parsed<ModExpression, S>> {
         match self.syntax {
             Mod::Module(_) => None,
             Mod::Expression(expression) => Some(Parsed {
@@ -593,7 +552,7 @@ impl Parsed<Mod> {
     }
 }
 
-impl Parsed<ModModule> {
+impl<S> Parsed<ModModule, S> {
     /// Returns the module body contained in this parsed output as a [`Suite`].
     pub fn suite(&self) -> &Suite {
         &self.syntax.body
@@ -690,20 +649,5 @@ pub struct ModeParseError;
 impl std::fmt::Display for ModeParseError {
     fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
         write!(f, r#"mode must be "exec", "eval", "ipython", or "single""#)
-    }
-}
-
-#[cfg(test)]
-mod deferred_tokens_tests {
-    use super::*;
-
-    #[test]
-    fn tokens_match_after_error_recovery() {
-        let source = Arc::new("def f(:\n    return 'x'  # comment\n".to_owned());
-        let options = ParseOptions::from(PySourceType::Python);
-        let eager = parse_unchecked(&source, options.clone());
-        let deferred = parse_with_deferred_tokens(&source, options);
-        assert_eq!(eager, deferred);
-        assert!(std::ptr::eq(deferred.tokens(), deferred.tokens()));
     }
 }
