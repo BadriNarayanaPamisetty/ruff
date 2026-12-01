@@ -66,10 +66,10 @@ pub(crate) fn enclosing_generic_contexts<'db>(
 }
 
 /// Returns the binding contexts introduced by the given scope or any enclosing scope.
-pub(crate) fn enclosing_binding_contexts<'db>(
-    index: SemanticIndex<'db>,
+pub(crate) fn enclosing_binding_contexts(
+    index: SemanticIndex<'_>,
     scope: FileScopeId,
-) -> impl Iterator<Item = BindingContext<'db>> {
+) -> impl Iterator<Item = BindingContext<'_>> {
     index
         .ancestor_scopes(scope)
         .filter_map(move |(_, ancestor_scope)| match ancestor_scope.node() {
