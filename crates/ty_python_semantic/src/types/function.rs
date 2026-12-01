@@ -262,10 +262,10 @@ pub(crate) fn is_implicit_classmethod(function_name: &str) -> bool {
 }
 
 /// Look up the function that owns this body scope without querying the semantic index again.
-fn function_node_ref<'db>(
-    index: SemanticIndex<'db>,
+fn function_node_ref(
+    index: SemanticIndex<'_>,
     body: FileScopeId,
-) -> &'db AstNodeRef<ast::StmtFunctionDef> {
+) -> &AstNodeRef<ast::StmtFunctionDef> {
     index.scope(body).node().expect_function()
 }
 
