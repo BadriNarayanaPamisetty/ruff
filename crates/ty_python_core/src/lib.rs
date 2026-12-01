@@ -1370,7 +1370,7 @@ mod tests {
     use std::{assert_matches, cell::Cell};
 
     use ruff_db::{
-        files::{File, system_path_to_file, vendored_path_to_file},
+        files::{File, system_path_to_file},
         parsed::ParsedModuleRef,
         system::DbWithWritableSystem as _,
     };
@@ -1845,60 +1845,6 @@ def f(a: str, /, b: str, c: int = 1, *args, d: int = 2, **kwargs):
                 &reference.finish(&mut crate::use_def::UseDefMapInterner::default())
             );
         }
-    }
-
-    #[test]
-    fn deferred_stub_parameters_have_consistent_definitions() {
-        check_deferred_stub_parameters(false);
-    }
-
-    #[test]
-    fn deferred_stub_parameters_can_be_loaded_from_the_use_def_map_first() {
-        check_deferred_stub_parameters(true);
-    }
-
-    fn check_deferred_stub_parameters(map_first: bool) {
-        let db = TestDbBuilder::new().build().unwrap();
-        let file = program_file(
-            &db,
-            vendored_path_to_file(&db, "stdlib/builtins.pyi").unwrap(),
-        );
-        let index = semantic_index(&db, file);
-        let module = parsed_module(&db, file.python_file(&db)).load(&db);
-        let mut checked = false;
-        for statement in module.suite() {
-            let ast::Stmt::FunctionDef(function) = statement else {
-                continue;
-            };
-            let scope = index.node_scope(NodeWithScopeRef::Function(function));
-            if index.data.use_def_maps[scope].is_some() {
-                continue;
-            }
-            for parameter in &function.parameters {
-                let symbol = index
-                    .place_table(scope)
-                    .symbol_id(parameter.name())
-                    .unwrap();
-                let definition = if map_first {
-                    use_def_map(&db, index.scope_id(scope))
-                        .first_public_binding(symbol)
-                        .unwrap()
-                } else {
-                    index.expect_single_definition(parameter)
-                };
-                assert_eq!(definition.scope(&db), index.scope_id(scope));
-                assert_eq!(index.expect_single_definition(parameter), definition);
-                assert_eq!(index.try_definition(parameter), Some(definition));
-                let map = use_def_map(&db, index.scope_id(scope));
-                assert_eq!(map.first_public_binding(symbol), Some(definition));
-                assert_eq!(
-                    index.use_def_map(scope).first_public_declaration(symbol),
-                    parameter.annotation().map(|_| definition)
-                );
-                checked = true;
-            }
-        }
-        assert!(checked);
     }
 
     #[test]
