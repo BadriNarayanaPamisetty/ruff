@@ -70,6 +70,34 @@ reveal_type(ordinary.answer())  # revealed: Unknown
 reveal_type(inferred.answer())  # revealed: Literal[42]
 ```
 
+## Calling a stub from a deferred body
+
+`/deps/codec.pyi`:
+
+```pyi
+def decode(*, data: bytes) -> str: ...
+```
+
+`/deps/reader.py`:
+
+```py
+# /// script
+# [tool.ty.analysis]
+# return-type-inference = "always"
+# ///
+
+from codec import decode
+
+def read(data: bytes):
+    return decode(data=data)
+```
+
+```py
+from reader import read
+
+reveal_type(read(b""))  # revealed: str
+```
+
 ## Bindings visible outside a function
 
 `/deps/dependency.py`:

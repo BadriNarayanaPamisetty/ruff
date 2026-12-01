@@ -1014,7 +1014,7 @@ struct StubParameterLayout {
     symbols: FrozenIndexVec<ScopedSymbolId, RetainedPlaceStates>,
 }
 
-#[derive(Debug, Copy, Clone)]
+#[derive(Debug, Copy, Clone, get_size2::GetSize, salsa::SalsaValue)]
 pub(super) struct StubParameter<'db> {
     pub(super) symbol: ScopedSymbolId,
     pub(super) definition: Definition<'db>,
@@ -1164,6 +1164,12 @@ pub enum ApplicableConstraints<'map, 'db> {
 }
 
 impl<'db> UseDefMap<'db> {
+    pub(super) fn for_stub_parameters(parameters: &[StubParameter<'db>]) -> Self {
+        let mut builder = Box::new(UseDefMapBuilder::new(ScopeKind::Function));
+        builder.record_stub_parameters(parameters.iter().copied());
+        builder.finish(&mut UseDefMapInterner::default())
+    }
+
     fn constraint_tables(&self) -> &ConstraintTables<'db> {
         self.constraint_tables
             .as_deref()
@@ -3729,7 +3735,7 @@ impl<'db> UseDefMapBuilder<'db> {
 
     /// Records deferred stub parameters in definition order so duplicate names retain
     /// their earlier bindings and declarations during construction.
-    fn record_stub_parameters(&mut self, parameters: Vec<StubParameter<'db>>) {
+    fn record_stub_parameters(&mut self, parameters: impl IntoIterator<Item = StubParameter<'db>>) {
         for StubParameter {
             symbol,
             definition,

@@ -74,8 +74,9 @@ pub use program_file::ProgramFile;
 
 /// Returns a view of the file index that resolves deferred function bodies on demand.
 ///
-/// The file query owns all scopes and parameter definitions. In unchecked Python
-/// files, a local lookup may also need the index of an individual function body.
+/// The file query owns all scopes. In unchecked Python files, a deferred body
+/// reuses the parameter definitions from the file index. In unchecked stubs,
+/// we can defer the parameter definitions themselves.
 /// Changing whether the file is checked invalidates the file query, so the view
 /// always routes lookups according to the current file index.
 #[inline]
@@ -83,9 +84,12 @@ pub fn semantic_index<'db>(db: &'db dyn Db, file: ProgramFile<'db>) -> SemanticI
     #[salsa::tracked(returns(ref), no_eq, heap_size=ruff_memory_usage::heap_size)]
     fn semantic_index<'db>(db: &'db dyn Db, file: ProgramFile<'db>) -> SemanticIndexData<'db> {
         let _span = tracing::trace_span!("semantic_index", ?file).entered();
+
         let module = parsed_module(db, file.python_file(db)).load(db);
+
         SemanticIndexBuilder::new(db, file, &module).build()
     }
+
     SemanticIndex {
         db,
         data: semantic_index(db, file),
@@ -123,8 +127,7 @@ pub fn place_table<'db>(db: &'db dyn Db, scope: ScopeId<'db>) -> Arc<PlaceTable>
 pub fn use_def_map<'db>(db: &'db dyn Db, scope: ScopeId<'db>) -> Arc<UseDefMap<'db>> {
     let program_file = scope.program_file(db);
     let _span = tracing::trace_span!("use_def_map", scope=?scope.as_id(), ?program_file).entered();
-    let index = semantic_index(db, program_file);
-    Arc::clone(index.shared_use_def_map(scope.file_scope_id(db)))
+    semantic_index(db, program_file).shared_use_def_map(scope)
 }
 
 /// All the bindings made in a loop, which are visible to the entire loop via "loop header
@@ -200,7 +203,8 @@ pub fn attribute_scopes<'db>(
 ) -> impl Iterator<Item = FileScopeId> + 'db {
     let index = semantic_index(db, class_body_scope.program_file(db));
     let class_scope_id = class_body_scope.file_scope_id(db);
-    ChildrenIter::new(&index.data.scopes, class_scope_id)
+    index
+        .child_scopes(class_scope_id)
         .filter_map(move |(child_scope_id, scope)| {
             let (function_scope_id, function_scope) =
                 if scope.node().scope_kind() == ScopeKind::TypeParams {
@@ -299,7 +303,7 @@ pub enum EnclosingSnapshotResult<'map, 'db> {
     NoLongerInEagerContext,
 }
 
-/// A lightweight handle to the canonical file index and its on-demand body queries.
+/// A borrowed view of the cached semantic index and the database used to query it.
 #[derive(Clone, Copy)]
 pub struct SemanticIndex<'db> {
     db: &'db dyn Db,
@@ -378,8 +382,12 @@ struct SemanticIndexData<'db> {
     /// Map from the file-local [`FileScopeId`] to the salsa-ingredient [`ScopeId`].
     scope_ids_by_scope: FrozenIndexVec<FileScopeId, ScopeId<'db>>,
 
-    /// Use-def map for each scope in this file.
-    use_def_maps: FrozenIndexVec<FileScopeId, Arc<UseDefMap<'db>>>,
+    /// A deferred body keeps its outline. Only stub functions with deferred parameters
+    /// have no use-def map in the file index.
+    use_def_maps: FrozenIndexVec<FileScopeId, Option<Arc<UseDefMap<'db>>>>,
+
+    /// Parameter nodes in unchecked stubs, indexed separately from eager definitions.
+    deferred_parameters: FrozenMap<DefinitionNodeKey, (FileScopeId, u32)>,
 
     /// The set of modules that are imported anywhere within this file.
     imported_modules: FrozenSet<ModuleName>,
@@ -470,13 +478,9 @@ impl<'db> SemanticIndex<'db> {
     /// Bindings and declarations for the receiver places exposed by the outline.
     /// Any method that writes or declares an attribute already has a full index.
     pub fn outline_use_def_map(self, scope: FileScopeId) -> &'db UseDefMap<'db> {
-        &self.data.use_def_maps[scope]
-    }
-
-    #[inline]
-    fn shared_use_def_map(self, scope: FileScopeId) -> &'db Arc<UseDefMap<'db>> {
-        self.body(scope)
-            .map_or_else(|| &self.data.use_def_maps[scope], |body| &body.use_def_map)
+        self.data.use_def_maps[scope]
+            .as_deref()
+            .unwrap_or_else(|| use_def_map(self.db, self.scope_id(scope)))
     }
 
     /// Returns the recorded use of an expression, if it loads a tracked place.
@@ -533,7 +537,30 @@ impl<'db> SemanticIndex<'db> {
     #[inline]
     #[track_caller]
     pub fn use_def_map(self, scope_id: FileScopeId) -> &'db UseDefMap<'db> {
-        self.shared_use_def_map(scope_id)
+        self.body(scope_id).map_or_else(
+            || self.outline_use_def_map(scope_id),
+            |body| &body.use_def_map,
+        )
+    }
+
+    /// Shares the scope's use-def map with the per-scope Salsa query.
+    fn shared_use_def_map(self, scope: ScopeId<'db>) -> Arc<UseDefMap<'db>> {
+        let scope_id = scope.file_scope_id(self.db);
+        if let Some(body) = self.body(scope_id) {
+            return Arc::clone(&body.use_def_map);
+        }
+        if let Some(map) = &self.data.use_def_maps[scope_id] {
+            return Arc::clone(map);
+        }
+        Arc::new(UseDefMap::for_stub_parameters(builder::stub_parameters(
+            self.db, scope,
+        )))
+    }
+
+    /// Looks up a deferred parameter by its position in the function's signature.
+    fn deferred_definition(self, key: DefinitionNodeKey) -> Option<&'db Definition<'db>> {
+        let (scope, position) = *self.data.deferred_parameters.get(&key)?;
+        Some(&builder::stub_parameters(self.db, self.scope_id(scope))[position as usize].definition)
     }
 
     /// Returns the modules imported anywhere in this file, including their parent packages.
@@ -843,6 +870,7 @@ impl<'db> SemanticIndex<'db> {
         let key = definition_key.into();
         self.ast_ids_for_node(key.index())
             .definitions(key)
+            .or_else(|| self.deferred_definition(key).map(std::slice::from_ref))
             .expect("definition should be present in the semantic index")
     }
 
@@ -854,6 +882,10 @@ impl<'db> SemanticIndex<'db> {
         let definition_key = DefinitionNodeKey::from_node_ref(definition_node);
         self.ast_ids_for_node(definition_key.index())
             .definitions(definition_key)
+            .or_else(|| {
+                self.deferred_definition(definition_key)
+                    .map(std::slice::from_ref)
+            })
     }
 
     /// Returns the [`definition::Definition`] salsa ingredient for `definition_key`.
@@ -887,7 +919,10 @@ impl<'db> SemanticIndex<'db> {
         definition_key: impl Into<DefinitionNodeKey>,
     ) -> Option<Definition<'db>> {
         let key = definition_key.into();
-        self.ast_ids_for_node(key.index()).definition(key).copied()
+        self.ast_ids_for_node(key.index())
+            .definition(key)
+            .or_else(|| self.deferred_definition(key))
+            .copied()
     }
 
     /// Returns the [`Expression`] ingredient for an expression node.
@@ -1335,7 +1370,7 @@ mod tests {
     use std::{assert_matches, cell::Cell};
 
     use ruff_db::{
-        files::{File, system_path_to_file},
+        files::{File, system_path_to_file, vendored_path_to_file},
         parsed::ParsedModuleRef,
         system::DbWithWritableSystem as _,
     };
@@ -1810,6 +1845,60 @@ def f(a: str, /, b: str, c: int = 1, *args, d: int = 2, **kwargs):
                 &reference.finish(&mut crate::use_def::UseDefMapInterner::default())
             );
         }
+    }
+
+    #[test]
+    fn deferred_stub_parameters_have_consistent_definitions() {
+        check_deferred_stub_parameters(false);
+    }
+
+    #[test]
+    fn deferred_stub_parameters_can_be_loaded_from_the_use_def_map_first() {
+        check_deferred_stub_parameters(true);
+    }
+
+    fn check_deferred_stub_parameters(map_first: bool) {
+        let db = TestDbBuilder::new().build().unwrap();
+        let file = program_file(
+            &db,
+            vendored_path_to_file(&db, "stdlib/builtins.pyi").unwrap(),
+        );
+        let index = semantic_index(&db, file);
+        let module = parsed_module(&db, file.python_file(&db)).load(&db);
+        let mut checked = false;
+        for statement in module.suite() {
+            let ast::Stmt::FunctionDef(function) = statement else {
+                continue;
+            };
+            let scope = index.node_scope(NodeWithScopeRef::Function(function));
+            if index.data.use_def_maps[scope].is_some() {
+                continue;
+            }
+            for parameter in &function.parameters {
+                let symbol = index
+                    .place_table(scope)
+                    .symbol_id(parameter.name())
+                    .unwrap();
+                let definition = if map_first {
+                    use_def_map(&db, index.scope_id(scope))
+                        .first_public_binding(symbol)
+                        .unwrap()
+                } else {
+                    index.expect_single_definition(parameter)
+                };
+                assert_eq!(definition.scope(&db), index.scope_id(scope));
+                assert_eq!(index.expect_single_definition(parameter), definition);
+                assert_eq!(index.try_definition(parameter), Some(definition));
+                let map = use_def_map(&db, index.scope_id(scope));
+                assert_eq!(map.first_public_binding(symbol), Some(definition));
+                assert_eq!(
+                    index.use_def_map(scope).first_public_declaration(symbol),
+                    parameter.annotation().map(|_| definition)
+                );
+                checked = true;
+            }
+        }
+        assert!(checked);
     }
 
     #[test]
