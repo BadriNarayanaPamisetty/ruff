@@ -108,7 +108,7 @@ def f(
     j: list["int" | None] | "bytes",
 ):
     reveal_type(a)  # revealed: int | Foo
-    reveal_type(b)  # revealed: int | memoryview[int] | bytes
+    reveal_type(b)  # revealed: int | memoryview[Any] | bytes
     reveal_type(c)  # revealed: TD | None
     reveal_type(d)  # revealed: P | None
     reveal_type(e)  # revealed: T@f | Foo

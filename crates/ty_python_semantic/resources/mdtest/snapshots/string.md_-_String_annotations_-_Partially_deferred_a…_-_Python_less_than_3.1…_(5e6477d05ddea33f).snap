@@ -54,7 +54,7 @@ mdtest path: crates/ty_python_semantic/resources/mdtest/annotations/string.md
 39 |     j: list["int" | None] | "bytes",
 40 | ):
 41 |     reveal_type(a)  # revealed: int | Foo
-42 |     reveal_type(b)  # revealed: int | memoryview[int] | bytes
+42 |     reveal_type(b)  # revealed: int | memoryview[Any] | bytes
 43 |     reveal_type(c)  # revealed: TD | None
 44 |     reveal_type(d)  # revealed: P | None
 45 |     reveal_type(e)  # revealed: T@f | Foo
